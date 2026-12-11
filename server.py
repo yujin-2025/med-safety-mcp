@@ -21,6 +21,7 @@ from mcp.server.fastmcp import FastMCP
 import report as _report
 from med_profile import fetch_one
 from pill_identify import CALLS, KEY, identify_one
+from concurrent.futures import ThreadPoolExecutor
 
 mcp = FastMCP("med-safety", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8000")))
 DUR_URL = (
@@ -163,9 +164,14 @@ def dur_check(item_seqs: list[str]) -> dict:
     code_set = set(codes)
     findings = {}
     unchecked = []
-    deadline = time.monotonic() + 22
+    # deadline = time.monotonic() + 22
+    started_at = time.monotonic()
+    deadline = started_at + 60
 
-    for code in codes:
+    def lookup_item(code: str):
+        item_findings = {}
+        error = None
+
         try:
             for row in _dur_rows(code, deadline):
                 partner = str(row["MIXTURE_ITEM_SEQ"]).strip()
@@ -176,14 +182,34 @@ def dur_check(item_seqs: list[str]) -> dict:
                 reason = str(row.get("PROHBT_CONTENT") or "").strip()
                 date = str(row.get("NOTIFICATION_DATE") or "").strip()
                 condition = str(row.get("REMARK") or "").strip()
-                findings[(pair, reason, date, condition)] = {
+                item_findings[(pair, reason, date, condition)] = {
                     "item_seqs": list(pair),
                     "reason": reason,
                     "notification_date": date,
                     "condition": condition,
                 }
-        except (requests.RequestException, TimeoutError, KeyError, TypeError, ValueError):
-            unchecked.append(code)
+
+        except (requests.RequestException, TimeoutError, KeyError, TypeError, ValueError) as exc:
+            response = getattr(exc, "response", None)
+            error = (
+                type(exc).__name__,
+                time.monotonic() - started_at,
+                getattr(response, "status_code", None),
+            )
+
+        return code, item_findings, error
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        for code, item_findings, error in executor.map(lookup_item, codes):
+            findings.update(item_findings)
+            if error is not None:
+                unchecked.append(code)
+                error_type, elapsed, http_status = error
+                print(
+                    f"[dur_check] item_seq={code} error={error_type} "
+                    f"elapsed={elapsed:.2f}s http_status={http_status}",
+                    flush=True,
+                )
 
     return {
         "status": "incomplete" if unchecked else "complete",
